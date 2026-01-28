@@ -5,66 +5,277 @@ Usage:
     greptile index <path>     Index a repository
     greptile search <query>   Search indexed codebase
     greptile serve            Start the API server
+    greptile status           Show indexing status
 """
+
+import sys
+import time
+from pathlib import Path
 
 import click
 
 
+def setup_logging(verbose: bool = False):
+    """Configure logging based on verbosity."""
+    import logging
+    
+    level = logging.DEBUG if verbose else logging.INFO
+    logging.basicConfig(
+        level=level,
+        format="%(message)s" if not verbose else "%(levelname)s: %(message)s",
+    )
+
+
 @click.group()
 @click.version_option(version="0.1.0", prog_name="greptile")
-def main() -> None:
+@click.option("-v", "--verbose", is_flag=True, help="Enable verbose output")
+@click.pass_context
+def main(ctx: click.Context, verbose: bool) -> None:
     """Greptile Clone - AI-powered codebase search."""
-    pass
+    ctx.ensure_object(dict)
+    ctx.obj["verbose"] = verbose
+    setup_logging(verbose)
 
 
 @main.command()
 @click.argument("path", type=click.Path(exists=True))
 @click.option("--collection", "-c", default="default", help="Collection name for storing embeddings")
-@click.option("--chunk-size", default=512, help="Maximum chunk size in tokens")
-def index(path: str, collection: str, chunk_size: int) -> None:
+@click.option("--data-dir", "-d", default="./chroma_data", help="Directory for ChromaDB storage")
+@click.option("--model", "-m", default=None, help="Embedding model name")
+@click.option("--batch-size", "-b", default=32, help="Embedding batch size")
+@click.pass_context
+def index(
+    ctx: click.Context,
+    path: str,
+    collection: str,
+    data_dir: str,
+    model: str | None,
+    batch_size: int,
+) -> None:
     """Index a repository or directory.
     
     Parses source files, generates embeddings, and stores them in the vector database.
+    
+    Examples:
+        greptile index .
+        greptile index ~/projects/myrepo -c myrepo
+        greptile index ./src --model all-mpnet-base-v2
     """
-    click.echo(f"🔍 Indexing: {path}")
+    from src.indexer.parser import CodeParser
+    from src.indexer.embedder import CodeEmbedder
+    from src.search.vector_store import VectorStore
+    
+    verbose = ctx.obj.get("verbose", False)
+    path_obj = Path(path).resolve()
+    
+    click.echo(f"🔍 Indexing: {path_obj}")
     click.echo(f"   Collection: {collection}")
-    click.echo(f"   Chunk size: {chunk_size}")
+    click.echo(f"   Data directory: {data_dir}")
     
-    # TODO: Implement indexing pipeline
-    # 1. Walk directory and find source files
-    # 2. Parse files with CodeParser
-    # 3. Generate embeddings with CodeEmbedder
-    # 4. Store in VectorStore
+    # Initialize components
+    click.echo("\n📦 Loading components...")
     
-    click.echo("⚠️  Indexing not yet implemented")
+    start_time = time.time()
+    
+    parser = CodeParser()
+    embedder = CodeEmbedder(model_name=model, batch_size=batch_size)
+    store = VectorStore(persist_directory=data_dir, collection_name=collection)
+    
+    # Warm up embedder (loads model)
+    click.echo(f"   Model: {embedder.model_name}")
+    embedder.warmup()
+    
+    # Parse files
+    click.echo("\n📄 Parsing source files...")
+    
+    if path_obj.is_file():
+        chunks = list(parser.parse_file(path_obj))
+    else:
+        chunks = list(parser.parse_directory(path_obj, recursive=True))
+    
+    if not chunks:
+        click.echo("⚠️  No source files found to index")
+        return
+    
+    click.echo(f"   Found {len(chunks)} code chunks")
+    
+    # Show some stats
+    chunk_types = {}
+    languages = {}
+    for chunk in chunks:
+        chunk_types[chunk.chunk_type] = chunk_types.get(chunk.chunk_type, 0) + 1
+        languages[chunk.language] = languages.get(chunk.language, 0) + 1
+    
+    if verbose:
+        click.echo(f"   Types: {chunk_types}")
+        click.echo(f"   Languages: {languages}")
+    
+    # Generate embeddings
+    click.echo("\n🧮 Generating embeddings...")
+    
+    embedded_chunks = embedder.embed_code_chunks(chunks, show_progress=True)
+    
+    click.echo(f"   Generated {len(embedded_chunks)} embeddings")
+    
+    # Store in vector database
+    click.echo("\n💾 Storing in vector database...")
+    
+    # Clear existing data for this collection (re-index)
+    existing_count = store.count()
+    if existing_count > 0:
+        click.echo(f"   Clearing {existing_count} existing entries...")
+        store.delete_collection()
+        store.set_collection(collection)  # Recreate
+    
+    ids = store.add_chunks(embedded_chunks)
+    
+    click.echo(f"   Stored {len(ids)} chunks")
+    
+    # Summary
+    elapsed = time.time() - start_time
+    click.echo(f"\n✅ Indexing complete in {elapsed:.1f}s")
+    click.echo(f"   Files processed: {len(set(c.file_path for c in chunks))}")
+    click.echo(f"   Chunks indexed: {len(chunks)}")
+    click.echo(f"   Collection: {collection}")
 
 
 @main.command()
 @click.argument("query")
 @click.option("--collection", "-c", default="default", help="Collection to search")
+@click.option("--data-dir", "-d", default="./chroma_data", help="Directory for ChromaDB storage")
 @click.option("--limit", "-n", default=10, help="Number of results to return")
-@click.option("--threshold", "-t", default=0.5, type=float, help="Similarity threshold (0-1)")
-def search(query: str, collection: str, limit: int, threshold: float) -> None:
-    """Search the indexed codebase with a natural language query."""
-    click.echo(f"🔎 Searching: {query}")
-    click.echo(f"   Collection: {collection}")
-    click.echo(f"   Limit: {limit}, Threshold: {threshold}")
+@click.option("--threshold", "-t", default=0.3, type=float, help="Similarity threshold (0-1)")
+@click.option("--model", "-m", default=None, help="Embedding model name")
+@click.option("--show-content", "-s", is_flag=True, help="Show full content of results")
+@click.option("--language", "-l", default=None, help="Filter by language (e.g., python)")
+@click.option("--type", "chunk_type", default=None, help="Filter by type (function, class, method)")
+@click.pass_context
+def search(
+    ctx: click.Context,
+    query: str,
+    collection: str,
+    data_dir: str,
+    limit: int,
+    threshold: float,
+    model: str | None,
+    show_content: bool,
+    language: str | None,
+    chunk_type: str | None,
+) -> None:
+    """Search the indexed codebase with a natural language query.
     
-    # TODO: Implement search
-    # 1. Generate embedding for query
-    # 2. Search VectorStore
-    # 3. Format and display results
+    Examples:
+        greptile search "function to parse JSON"
+        greptile search "authentication logic" -n 5
+        greptile search "database connection" --language python
+        greptile search "unit tests" --type function -s
+    """
+    from src.indexer.embedder import CodeEmbedder
+    from src.search.vector_store import VectorStore
     
-    click.echo("⚠️  Search not yet implemented")
+    verbose = ctx.obj.get("verbose", False)
+    
+    # Build metadata filter
+    where = {}
+    if language:
+        where["language"] = language
+    if chunk_type:
+        where["chunk_type"] = chunk_type
+    
+    # Initialize components
+    embedder = CodeEmbedder(model_name=model)
+    store = VectorStore(persist_directory=data_dir, collection_name=collection)
+    
+    # Check if collection exists
+    if store.count() == 0:
+        click.echo(f"⚠️  Collection '{collection}' is empty. Run 'greptile index' first.")
+        sys.exit(1)
+    
+    if verbose:
+        click.echo(f"🔎 Searching: {query}")
+        click.echo(f"   Collection: {collection} ({store.count()} chunks)")
+        if where:
+            click.echo(f"   Filters: {where}")
+    
+    # Perform search
+    results = store.search_by_text(
+        query_text=query,
+        embedder=embedder,
+        n_results=limit,
+        where=where if where else None,
+        min_score=threshold,
+    )
+    
+    if not results:
+        click.echo("No results found matching your query.")
+        return
+    
+    # Display results
+    click.echo(f"\n📊 Found {len(results)} results:\n")
+    
+    for i, result in enumerate(results, 1):
+        score_bar = "█" * int(result.score * 10) + "░" * (10 - int(result.score * 10))
+        
+        # Header with score
+        click.echo(f"{'─' * 60}")
+        click.echo(f"[{i}] {result.location}")
+        click.echo(f"    Score: {score_bar} {result.score:.3f}")
+        
+        # Metadata
+        meta_parts = []
+        if result.chunk_type:
+            meta_parts.append(result.chunk_type)
+        if result.name:
+            meta_parts.append(result.name)
+        if result.language:
+            meta_parts.append(result.language)
+        
+        if meta_parts:
+            click.echo(f"    Type: {' | '.join(meta_parts)}")
+        
+        # Docstring if available
+        docstring = result.metadata.get("docstring")
+        if docstring:
+            # Truncate long docstrings
+            if len(docstring) > 100:
+                docstring = docstring[:100] + "..."
+            click.echo(f"    Doc: {docstring}")
+        
+        # Content preview or full content
+        if show_content:
+            click.echo(f"\n{result.content}\n")
+        else:
+            # Show first few lines
+            lines = result.content.split("\n")[:5]
+            preview = "\n    ".join(lines)
+            if len(result.content.split("\n")) > 5:
+                preview += "\n    ..."
+            click.echo(f"\n    {preview}\n")
+    
+    click.echo(f"{'─' * 60}")
 
 
 @main.command()
 @click.option("--host", default="127.0.0.1", help="Host to bind to")
 @click.option("--port", "-p", default=8000, help="Port to bind to")
 @click.option("--reload", is_flag=True, help="Enable auto-reload for development")
-def serve(host: str, port: int, reload: bool) -> None:
-    """Start the API server."""
+@click.option("--data-dir", "-d", default="./chroma_data", help="Directory for ChromaDB storage")
+def serve(host: str, port: int, reload: bool, data_dir: str) -> None:
+    """Start the API server.
+    
+    Examples:
+        greptile serve
+        greptile serve --host 0.0.0.0 --port 8080
+        greptile serve --reload  # Development mode
+    """
+    import os
+    
+    # Set environment variable for data directory
+    os.environ["GREPTILE_DATA_DIR"] = data_dir
+    
     click.echo(f"🚀 Starting server at http://{host}:{port}")
+    click.echo(f"   Data directory: {data_dir}")
+    click.echo(f"   API docs: http://{host}:{port}/docs")
     
     import uvicorn
     uvicorn.run(
@@ -76,17 +287,77 @@ def serve(host: str, port: int, reload: bool) -> None:
 
 
 @main.command()
-def status() -> None:
-    """Show indexing status and statistics."""
+@click.option("--collection", "-c", default=None, help="Specific collection to show")
+@click.option("--data-dir", "-d", default="./chroma_data", help="Directory for ChromaDB storage")
+def status(collection: str | None, data_dir: str) -> None:
+    """Show indexing status and statistics.
+    
+    Examples:
+        greptile status
+        greptile status -c myrepo
+    """
+    from src.search.vector_store import VectorStore
+    
     click.echo("📊 Greptile Clone Status")
-    click.echo("=" * 40)
+    click.echo("=" * 50)
     
-    # TODO: Implement status
-    # - Show indexed collections
-    # - Document counts
-    # - Storage size
+    store = VectorStore(persist_directory=data_dir)
     
-    click.echo("⚠️  Status not yet implemented")
+    collections = store.list_collections()
+    
+    if not collections:
+        click.echo("\n⚠️  No collections found. Run 'greptile index' to create one.")
+        return
+    
+    click.echo(f"\n📁 Data directory: {data_dir}")
+    click.echo(f"📚 Collections: {len(collections)}\n")
+    
+    for coll_name in collections:
+        if collection and coll_name != collection:
+            continue
+        
+        info = store.get_collection_info(coll_name)
+        click.echo(f"  [{coll_name}]")
+        click.echo(f"    Documents: {info['count']}")
+        
+        if info.get("metadata"):
+            for key, value in info["metadata"].items():
+                if not key.startswith("hnsw"):  # Skip internal config
+                    click.echo(f"    {key}: {value}")
+        click.echo()
+
+
+@main.command()
+@click.argument("name")
+@click.option("--data-dir", "-d", default="./chroma_data", help="Directory for ChromaDB storage")
+@click.option("--yes", "-y", is_flag=True, help="Skip confirmation")
+def delete(name: str, data_dir: str, yes: bool) -> None:
+    """Delete a collection.
+    
+    Examples:
+        greptile delete myrepo
+        greptile delete old-collection -y
+    """
+    from src.search.vector_store import VectorStore
+    
+    store = VectorStore(persist_directory=data_dir)
+    
+    # Check if collection exists
+    collections = store.list_collections()
+    if name not in collections:
+        click.echo(f"⚠️  Collection '{name}' not found")
+        return
+    
+    info = store.get_collection_info(name)
+    
+    if not yes:
+        click.confirm(
+            f"Delete collection '{name}' with {info['count']} documents?",
+            abort=True,
+        )
+    
+    store.delete_collection(name)
+    click.echo(f"✅ Deleted collection '{name}'")
 
 
 if __name__ == "__main__":

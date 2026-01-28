@@ -8,19 +8,31 @@ Provides endpoints for:
 - Managing collections
 """
 
+import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
+import logging
 
-from fastapi import FastAPI, HTTPException, status
+from fastapi import FastAPI, HTTPException, status, BackgroundTasks
 from pydantic import BaseModel, Field
 
+logger = logging.getLogger(__name__)
 
+# Configuration from environment
+DATA_DIR = os.environ.get("GREPTILE_DATA_DIR", "./chroma_data")
+DEFAULT_MODEL = os.environ.get("GREPTILE_MODEL", "all-MiniLM-L6-v2")
+
+
+# ============================================================================
 # Request/Response Models
+# ============================================================================
 
 class HealthResponse(BaseModel):
     """Health check response."""
     status: str = "healthy"
     version: str = "0.1.0"
+    data_dir: str = DATA_DIR
 
 
 class SearchRequest(BaseModel):
@@ -28,7 +40,9 @@ class SearchRequest(BaseModel):
     query: str = Field(..., min_length=1, description="Natural language search query")
     collection: str = Field(default="default", description="Collection to search")
     limit: int = Field(default=10, ge=1, le=100, description="Maximum results to return")
-    threshold: float = Field(default=0.5, ge=0, le=1, description="Minimum similarity score")
+    threshold: float = Field(default=0.3, ge=0, le=1, description="Minimum similarity score")
+    language: str | None = Field(default=None, description="Filter by programming language")
+    chunk_type: str | None = Field(default=None, description="Filter by chunk type (function, class, method)")
 
 
 class SearchResultItem(BaseModel):
@@ -39,11 +53,16 @@ class SearchResultItem(BaseModel):
     start_line: int | None
     end_line: int | None
     language: str | None
+    chunk_type: str | None
+    name: str | None
+    docstring: str | None
+    location: str
 
 
 class SearchResponse(BaseModel):
     """Search response payload."""
     query: str
+    collection: str
     results: list[SearchResultItem]
     total: int
 
@@ -53,21 +72,34 @@ class IndexRequest(BaseModel):
     path: str = Field(..., description="Path to repository or directory")
     collection: str = Field(default="default", description="Collection name")
     recursive: bool = Field(default=True, description="Index subdirectories")
+    clear_existing: bool = Field(default=True, description="Clear existing collection data")
 
 
 class IndexResponse(BaseModel):
     """Index response payload."""
     status: str
+    message: str
     path: str
     collection: str
-    files_indexed: int
-    chunks_created: int
+    files_indexed: int = 0
+    chunks_created: int = 0
+
+
+class IndexProgressResponse(BaseModel):
+    """Index progress for async indexing."""
+    status: str  # pending, running, complete, error
+    path: str
+    collection: str
+    files_indexed: int = 0
+    chunks_created: int = 0
+    error: str | None = None
 
 
 class CollectionInfo(BaseModel):
     """Information about a collection."""
     name: str
     document_count: int
+    metadata: dict = {}
 
 
 class CollectionsResponse(BaseModel):
@@ -75,40 +107,81 @@ class CollectionsResponse(BaseModel):
     collections: list[CollectionInfo]
 
 
+class DeleteResponse(BaseModel):
+    """Delete operation response."""
+    status: str
+    message: str
+
+
+# ============================================================================
+# Global State
+# ============================================================================
+
+# Indexing jobs status tracking
+_indexing_jobs: dict[str, IndexProgressResponse] = {}
+
+
+# ============================================================================
 # Application Setup
+# ============================================================================
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan manager for startup/shutdown."""
     # Startup
-    # TODO: Initialize vector store, load models, etc.
-    print("🚀 Greptile Clone API starting up...")
+    logger.info("🚀 Greptile Clone API starting up...")
+    logger.info(f"   Data directory: {DATA_DIR}")
+    logger.info(f"   Default model: {DEFAULT_MODEL}")
+    
+    # Pre-load embedder to warm up
+    try:
+        from src.indexer.embedder import get_embedder
+        embedder = get_embedder(model_name=DEFAULT_MODEL)
+        embedder.warmup()
+        logger.info("   Embedder warmed up")
+    except Exception as e:
+        logger.warning(f"   Could not warm up embedder: {e}")
     
     yield
     
     # Shutdown
-    # TODO: Cleanup resources
-    print("👋 Greptile Clone API shutting down...")
+    logger.info("👋 Greptile Clone API shutting down...")
 
 
 app = FastAPI(
     title="Greptile Clone API",
-    description="AI-powered codebase search and understanding",
+    description="""
+AI-powered codebase search and understanding.
+
+## Features
+
+- **Semantic Search**: Find code using natural language queries
+- **Multi-language Support**: Python, JavaScript, TypeScript, and more
+- **AST-aware Parsing**: Intelligent extraction of functions, classes, and methods
+- **Collection Management**: Organize multiple codebases
+
+## Quick Start
+
+1. Index a codebase: `POST /index` with `{"path": "/path/to/repo"}`
+2. Search: `POST /search` with `{"query": "authentication logic"}`
+    """,
     version="0.1.0",
     lifespan=lifespan,
 )
 
 
+# ============================================================================
 # Endpoints
+# ============================================================================
 
 @app.get("/health", response_model=HealthResponse, tags=["System"])
 async def health_check() -> HealthResponse:
     """
     Health check endpoint.
     
-    Returns the service status and version.
+    Returns the service status, version, and configuration.
     """
-    return HealthResponse()
+    return HealthResponse(data_dir=DATA_DIR)
 
 
 @app.get("/", tags=["System"])
@@ -119,6 +192,11 @@ async def root() -> dict[str, Any]:
         "version": "0.1.0",
         "docs": "/docs",
         "health": "/health",
+        "endpoints": {
+            "search": "POST /search",
+            "index": "POST /index",
+            "collections": "GET /collections",
+        },
     }
 
 
@@ -129,66 +207,224 @@ async def search(request: SearchRequest) -> SearchResponse:
     
     Performs semantic similarity search using the query text
     against indexed code embeddings.
-    """
-    # TODO: Implement search
-    # 1. Generate embedding for query
-    # 2. Search vector store
-    # 3. Format results
     
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="Search endpoint not yet implemented",
+    **Example request:**
+    ```json
+    {
+        "query": "function to validate email addresses",
+        "collection": "myproject",
+        "limit": 10,
+        "threshold": 0.3
+    }
+    ```
+    """
+    from src.indexer.embedder import get_embedder
+    from src.search.vector_store import VectorStore
+    
+    # Initialize components
+    embedder = get_embedder(model_name=DEFAULT_MODEL)
+    store = VectorStore(persist_directory=DATA_DIR, collection_name=request.collection)
+    
+    # Check if collection has data
+    if store.count() == 0:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Collection '{request.collection}' is empty. Index a codebase first.",
+        )
+    
+    # Build metadata filter
+    where = {}
+    if request.language:
+        where["language"] = request.language
+    if request.chunk_type:
+        where["chunk_type"] = request.chunk_type
+    
+    # Perform search
+    results = store.search_by_text(
+        query_text=request.query,
+        embedder=embedder,
+        n_results=request.limit,
+        where=where if where else None,
+        min_score=request.threshold,
+    )
+    
+    # Convert to response format
+    result_items = [
+        SearchResultItem(
+            content=r.content,
+            score=r.score,
+            file_path=r.file_path,
+            start_line=r.start_line,
+            end_line=r.end_line,
+            language=r.language,
+            chunk_type=r.chunk_type,
+            name=r.name,
+            docstring=r.metadata.get("docstring"),
+            location=r.location,
+        )
+        for r in results
+    ]
+    
+    return SearchResponse(
+        query=request.query,
+        collection=request.collection,
+        results=result_items,
+        total=len(result_items),
     )
 
 
 @app.post("/index", response_model=IndexResponse, tags=["Indexing"])
-async def index_repository(request: IndexRequest) -> IndexResponse:
+async def index_repository(
+    request: IndexRequest,
+    background_tasks: BackgroundTasks,
+) -> IndexResponse:
     """
     Index a repository or directory.
     
     Parses source files, generates embeddings, and stores them
     in the vector database for later searching.
-    """
-    # TODO: Implement indexing
-    # 1. Validate path exists
-    # 2. Parse files with CodeParser
-    # 3. Generate embeddings with CodeEmbedder
-    # 4. Store in VectorStore
     
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="Indexing endpoint not yet implemented",
+    **Example request:**
+    ```json
+    {
+        "path": "/path/to/repository",
+        "collection": "myproject",
+        "recursive": true
+    }
+    ```
+    
+    Note: For large repositories, consider using the async endpoint.
+    """
+    from src.indexer.parser import CodeParser
+    from src.indexer.embedder import get_embedder
+    from src.search.vector_store import VectorStore
+    
+    path = Path(request.path).resolve()
+    
+    # Validate path
+    if not path.exists():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Path not found: {request.path}",
+        )
+    
+    # Initialize components
+    parser = CodeParser()
+    embedder = get_embedder(model_name=DEFAULT_MODEL)
+    store = VectorStore(persist_directory=DATA_DIR, collection_name=request.collection)
+    
+    # Parse files
+    if path.is_file():
+        chunks = list(parser.parse_file(path))
+    else:
+        chunks = list(parser.parse_directory(path, recursive=request.recursive))
+    
+    if not chunks:
+        return IndexResponse(
+            status="complete",
+            message="No source files found to index",
+            path=str(path),
+            collection=request.collection,
+            files_indexed=0,
+            chunks_created=0,
+        )
+    
+    # Clear existing data if requested
+    if request.clear_existing and store.count() > 0:
+        store.delete_collection()
+        store.set_collection(request.collection)
+    
+    # Generate embeddings
+    embedded_chunks = embedder.embed_code_chunks(chunks, show_progress=False)
+    
+    # Store in vector database
+    store.add_chunks(embedded_chunks)
+    
+    files_indexed = len(set(c.file_path for c in chunks))
+    
+    return IndexResponse(
+        status="complete",
+        message=f"Successfully indexed {files_indexed} files",
+        path=str(path),
+        collection=request.collection,
+        files_indexed=files_indexed,
+        chunks_created=len(chunks),
     )
 
 
 @app.get("/collections", response_model=CollectionsResponse, tags=["Collections"])
 async def list_collections() -> CollectionsResponse:
-    """List all indexed collections."""
-    # TODO: Implement collection listing
+    """List all indexed collections with their document counts."""
+    from src.search.vector_store import VectorStore
     
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="Collection listing not yet implemented",
+    store = VectorStore(persist_directory=DATA_DIR)
+    
+    collections = []
+    for name in store.list_collections():
+        info = store.get_collection_info(name)
+        collections.append(CollectionInfo(
+            name=name,
+            document_count=info["count"],
+            metadata=info.get("metadata", {}),
+        ))
+    
+    return CollectionsResponse(collections=collections)
+
+
+@app.get("/collections/{name}", response_model=CollectionInfo, tags=["Collections"])
+async def get_collection(name: str) -> CollectionInfo:
+    """Get detailed information about a specific collection."""
+    from src.search.vector_store import VectorStore
+    
+    store = VectorStore(persist_directory=DATA_DIR)
+    
+    if name not in store.list_collections():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Collection '{name}' not found",
+        )
+    
+    info = store.get_collection_info(name)
+    return CollectionInfo(
+        name=name,
+        document_count=info["count"],
+        metadata=info.get("metadata", {}),
     )
 
 
-@app.delete("/collections/{name}", tags=["Collections"])
-async def delete_collection(name: str) -> dict[str, str]:
+@app.delete("/collections/{name}", response_model=DeleteResponse, tags=["Collections"])
+async def delete_collection(name: str) -> DeleteResponse:
     """Delete a collection and all its indexed data."""
-    # TODO: Implement collection deletion
+    from src.search.vector_store import VectorStore
     
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="Collection deletion not yet implemented",
+    store = VectorStore(persist_directory=DATA_DIR)
+    
+    if name not in store.list_collections():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Collection '{name}' not found",
+        )
+    
+    info = store.get_collection_info(name)
+    count = info["count"]
+    
+    store.delete_collection(name)
+    
+    return DeleteResponse(
+        status="deleted",
+        message=f"Deleted collection '{name}' with {count} documents",
     )
 
 
+# ============================================================================
 # Error Handlers
+# ============================================================================
 
 @app.exception_handler(Exception)
 async def generic_exception_handler(request, exc):
     """Handle unexpected errors."""
+    logger.exception(f"Unhandled error: {exc}")
     return {
         "error": "Internal server error",
-        "detail": str(exc) if app.debug else "An unexpected error occurred",
+        "detail": str(exc),
     }
