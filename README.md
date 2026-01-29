@@ -12,6 +12,7 @@ An AI-powered codebase search and understanding tool. Index your repositories an
 - 🖥️ **CLI Interface** - Index and search from the command line
 - 🐙 **GitHub Integration** - Index repos directly from GitHub via API (no clone needed)
 - 📋 **PR Summaries** - AI-generated PR analysis with confidence scores and mermaid diagrams
+- 🤖 **Automated Code Review** - Detect bugs and post review comments on PRs
 
 ## Quick Start
 
@@ -59,6 +60,10 @@ greptile github-repos -u torvalds -n 10
 greptile pr-summary https://github.com/owner/repo/pull/123
 greptile pr-summary https://github.com/facebook/react/pull/12345 --format json
 
+# Run automated code review on a PR
+greptile review https://github.com/owner/repo/pull/123
+greptile review https://github.com/owner/repo/pull/123 --dry-run  # Preview only
+
 # Search the indexed codebase
 greptile search "function that handles user authentication"
 greptile search "authentication logic" --language python
@@ -97,6 +102,16 @@ curl -X POST http://localhost:8000/github/pr/summary \
 
 # Get PR summary directly
 curl "http://localhost:8000/github/pr/owner/repo/123"
+
+# Run automated code review
+curl -X POST http://localhost:8000/github/review \
+  -H "Content-Type: application/json" \
+  -H "Authorization: token YOUR_GITHUB_TOKEN" \
+  -d '{"url": "https://github.com/owner/repo/pull/123"}'
+
+# Review with dry run (preview only)
+curl -X POST http://localhost:8000/github/review \
+  -d '{"url": "https://github.com/owner/repo/pull/123", "dry_run": true}'
 ```
 
 ## Project Structure

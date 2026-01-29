@@ -767,6 +767,172 @@ async def github_pr_summary_direct(
         )
 
 
+# ============================================================================
+# Code Review Endpoints
+# ============================================================================
+
+class ReviewRequest(BaseModel):
+    """Request for automated code review."""
+    url: str = Field(..., description="GitHub PR URL")
+    dry_run: bool = Field(default=False, description="Don't post comments to GitHub")
+
+
+class ReviewCommentItem(BaseModel):
+    """A single review comment."""
+    path: str
+    line: int
+    message: str
+    severity: str
+    suggestion: str | None
+    rule_id: str | None
+
+
+class ReviewResponse(BaseModel):
+    """Code review response."""
+    pr_url: str
+    error_count: int
+    warning_count: int
+    comments: list[ReviewCommentItem]
+    summary: str
+    posted: bool
+
+
+@app.post("/github/review", response_model=ReviewResponse, tags=["Code Review"])
+async def github_review(request: ReviewRequest) -> ReviewResponse:
+    """
+    Perform automated code review on a GitHub PR.
+    
+    Analyzes the PR for common issues and posts review comments.
+    Set dry_run=true to preview without posting.
+    
+    **Example request:**
+    ```json
+    {
+        "url": "https://github.com/owner/repo/pull/123",
+        "dry_run": false
+    }
+    ```
+    """
+    from src.github_integration import GitHubClient, GitHubAuth
+    from src.code_reviewer import review_pr
+    from src.pr_analyzer import PRAnalyzer
+    
+    auth = GitHubAuth()
+    client = GitHubClient(auth)
+    
+    # Parse URL
+    try:
+        analyzer = PRAnalyzer(client)
+        owner, repo, number = analyzer.parse_pr_url(request.url)
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid PR URL: {str(e)}"
+        )
+    
+    # Check auth if not dry run
+    if not request.dry_run and not auth.is_authenticated:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="GITHUB_TOKEN required to post review comments. Set dry_run=true to preview."
+        )
+    
+    # Run review
+    try:
+        result = review_pr(client, owner, repo, number, post_comments=not request.dry_run)
+        
+        return ReviewResponse(
+            pr_url=result.pr_url,
+            error_count=result.error_count,
+            warning_count=result.warning_count,
+            comments=[
+                ReviewCommentItem(
+                    path=c.path,
+                    line=c.line,
+                    message=c.message,
+                    severity=c.severity.value,
+                    suggestion=c.suggestion,
+                    rule_id=c.rule_id,
+                )
+                for c in result.comments
+            ],
+            summary=result.summary,
+            posted=not request.dry_run and len(result.comments) > 0,
+        )
+    except requests.HTTPError as e:
+        if e.response.status_code == 404:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="PR not found or no access"
+            )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"GitHub API error: {str(e)}"
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Review failed: {str(e)}"
+        )
+
+
+@app.post("/github/review/{owner}/{repo}/{number}", response_model=ReviewResponse, tags=["Code Review"])
+async def github_review_direct(
+    owner: str,
+    repo: str,
+    number: int,
+    dry_run: bool = False
+) -> ReviewResponse:
+    """
+    Review a PR directly from path parameters.
+    
+    Example: `POST /github/review/owner/repo/123`
+    """
+    from src.github_integration import GitHubClient, GitHubAuth
+    from src.code_reviewer import review_pr
+    
+    auth = GitHubAuth()
+    client = GitHubClient(auth)
+    
+    if not dry_run and not auth.is_authenticated:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="GITHUB_TOKEN required to post review comments. Set dry_run=true to preview."
+        )
+    
+    try:
+        result = review_pr(client, owner, repo, number, post_comments=not dry_run)
+        
+        return ReviewResponse(
+            pr_url=result.pr_url,
+            error_count=result.error_count,
+            warning_count=result.warning_count,
+            comments=[
+                ReviewCommentItem(
+                    path=c.path,
+                    line=c.line,
+                    message=c.message,
+                    severity=c.severity.value,
+                    suggestion=c.suggestion,
+                    rule_id=c.rule_id,
+                )
+                for c in result.comments
+            ],
+            summary=result.summary,
+            posted=not dry_run and len(result.comments) > 0,
+        )
+    except requests.HTTPError as e:
+        if e.response.status_code == 404:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="PR not found or no access"
+            )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"GitHub API error: {str(e)}"
+        )
+
+
 @app.exception_handler(Exception)
 async def generic_exception_handler(request, exc):
     """Handle unexpected errors."""

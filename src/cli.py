@@ -618,5 +618,127 @@ def pr_summary(url: str, fmt: str, no_diagram: bool) -> None:
         sys.exit(1)
 
 
+@main.command()
+@click.argument("url")
+@click.option("--dry-run", is_flag=True, help="Don't post comments, just show what would be reviewed")
+@click.option("--format", "fmt", default="text", type=click.Choice(["text", "json"]), help="Output format")
+def review(url: str, dry_run: bool, fmt: str) -> None:
+    """Review a GitHub PR and post automated comments.
+    
+    Performs automated code review on a PR and posts comments for issues found.
+    
+    Detects:
+    - Duplicate sort keys
+    - Unused imports
+    - Bare except clauses
+    - Mutable default arguments
+    - Debug print statements
+    - And more...
+    
+    Examples:
+        greptile review https://github.com/owner/repo/pull/123
+        greptile review https://github.com/owner/repo/pull/123 --dry-run
+        greptile review https://github.com/owner/repo/pull/123 --format json
+    """
+    from src.github_integration import GitHubClient, GitHubAuth
+    from src.code_reviewer import review_pr, ReviewResult
+    from src.pr_analyzer import PRAnalyzer
+    from src.code_reviewer import CodeReviewer
+    import json as json_lib
+    
+    click.echo("🔍 Starting automated code review...")
+    click.echo()
+    
+    # Setup
+    auth = GitHubAuth()
+    client = GitHubClient(auth)
+    
+    # Parse PR URL
+    try:
+        analyzer = PRAnalyzer(client)
+        owner, repo, number = analyzer.parse_pr_url(url)
+        click.echo(f"📦 Repository: {owner}/{repo}")
+        click.echo(f"🔢 PR Number: #{number}")
+        click.echo()
+    except ValueError as e:
+        click.echo(f"❌ Error: {e}", err=True)
+        sys.exit(1)
+    
+    # Check auth for posting
+    if not dry_run and not auth.is_authenticated:
+        click.echo("⚠️  Warning: No GITHUB_TOKEN set. Cannot post review comments.")
+        click.echo("   Set GITHUB_TOKEN to enable posting reviews.")
+        click.echo("   Running in dry-run mode...")
+        click.echo()
+        dry_run = True
+    
+    # Run review
+    try:
+        result = review_pr(client, owner, repo, number, post_comments=not dry_run)
+        
+        if fmt == "json":
+            output = {
+                "pr_url": result.pr_url,
+                "error_count": result.error_count,
+                "warning_count": result.warning_count,
+                "comments": [
+                    {
+                        "path": c.path,
+                        "line": c.line,
+                        "message": c.message,
+                        "severity": c.severity.value,
+                        "suggestion": c.suggestion,
+                        "rule_id": c.rule_id,
+                    }
+                    for c in result.comments
+                ],
+                "summary": result.summary,
+            }
+            click.echo(json_lib.dumps(output, indent=2))
+        else:
+            # Text output
+            click.echo("=" * 70)
+            click.echo("🤖 Code Review Results")
+            click.echo("=" * 70)
+            click.echo()
+            click.echo(f"📊 Summary: {result.summary}")
+            click.echo()
+            
+            if result.error_count > 0:
+                click.echo(f"❌ Errors: {result.error_count}")
+            if result.warning_count > 0:
+                click.echo(f"⚠️  Warnings: {result.warning_count}")
+            
+            if result.comments:
+                click.echo()
+                click.echo("📋 Issues Found:")
+                click.echo("-" * 70)
+                
+                for i, comment in enumerate(result.comments, 1):
+                    icon = {"error": "❌", "warning": "⚠️", "info": "ℹ️"}.get(comment.severity.value, "•")
+                    click.echo(f"\n{i}. {icon} {comment.path}:{comment.line}")
+                    click.echo(f"   Rule: `{comment.rule_id}`")
+                    click.echo(f"   {comment.message}")
+                    if comment.suggestion:
+                        click.echo(f"   💡 Suggestion: {comment.suggestion}")
+                
+                click.echo()
+                click.echo("-" * 70)
+            
+            if dry_run:
+                click.echo("\n🔍 This was a dry run. No comments were posted to GitHub.")
+                click.echo("   Run without --dry-run to post the review.")
+            else:
+                click.echo("\n✅ Review posted to GitHub!")
+        
+        # Exit with error code if issues found
+        if result.error_count > 0:
+            sys.exit(1)
+            
+    except Exception as e:
+        click.echo(f"❌ Review failed: {e}", err=True)
+        sys.exit(1)
+
+
 if __name__ == "__main__":
     main()
