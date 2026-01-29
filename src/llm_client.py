@@ -92,8 +92,9 @@ class KimiClient:
         payload = {
             "model": self.model,
             "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens
+            "temperature": 1,  # Must be 1 for kimi-k2.5
+            "max_tokens": max_tokens,
+            "stream": False
         }
         
         response = requests.post(
