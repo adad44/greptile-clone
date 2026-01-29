@@ -882,5 +882,37 @@ def review_context(url: str, repo_collection: Optional[str]) -> None:
         sys.exit(1)
 
 
+@main.command()
+@click.argument("query_text")
+@click.option("--original-comment", "-c", default="", help="Original review comment being replied to")
+@click.option("--file", "-f", default="", help="File path")
+@click.option("--line", "-l", default=1, help="Line number")
+def semantic(query_text: str, original_comment: str, file: str, line: int) -> None:
+    """Test @semantic follow-up responses (interactive mode).
+    
+    Examples:
+        greptile semantic "why is this risky?" -c "Found duplicate sort key"
+        greptile semantic "how do I fix this?" -f src/utils.py -l 42
+        greptile semantic "what's the impact?"
+    """
+    from src.followup_handler import SemanticResponder
+    
+    click.echo("🧠 @semantic response:")
+    click.echo("=" * 70)
+    
+    responder = SemanticResponder(None)
+    
+    query = responder.parse_query(query_text, file, line)
+    query.original_comment = original_comment or "Code review comment here"
+    
+    response = responder.respond(query)
+    formatted = responder.format_response(response)
+    
+    click.echo(formatted)
+    click.echo("=" * 70)
+    click.echo(f"Query type: {query.query_type.value}")
+    click.echo(f"Confidence: {response.confidence:.0%}")
+
+
 if __name__ == "__main__":
     main()

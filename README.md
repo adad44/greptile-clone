@@ -14,6 +14,7 @@ An AI-powered codebase search and understanding tool. Index your repositories an
 - 📋 **PR Summaries** - AI-generated PR analysis with confidence scores and mermaid diagrams
 - 🤖 **Automated Code Review** - Detect bugs and post review comments on PRs
 - 📦 **Full Repo Ingestion** - Index entire codebases with dependency graphs
+- 💬 **@semantic Follow-ups** - Interactive Q&A on review comments
 
 ## Quick Start
 
@@ -68,6 +69,10 @@ greptile pr-summary https://github.com/facebook/react/pull/12345 --format json
 # Run automated code review on a PR
 greptile review https://github.com/owner/repo/pull/123
 greptile review https://github.com/owner/repo/pull/123 --dry-run  # Preview only
+
+# Interactive follow-ups with @semantic
+greptile semantic "why is this risky?" -c "Found duplicate sort key"
+greptile semantic "how do I fix this?" -f src/utils.py -l 42
 
 # Search the indexed codebase
 greptile search "function that handles user authentication"

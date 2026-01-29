@@ -1030,6 +1030,102 @@ async def get_ingestion_status(collection: str) -> dict:
         )
 
 
+# ============================================================================
+# @semantic Follow-up Endpoints
+# ============================================================================
+
+class SemanticQueryRequest(BaseModel):
+    """Request for @semantic follow-up query"""
+    query: str = Field(..., description="User's follow-up question")
+    original_comment: str = Field(..., description="Original review comment being replied to")
+    file_path: str | None = Field(default=None, description="File path")
+    line_number: int = Field(default=1, description="Line number")
+
+
+class SemanticQueryResponse(BaseModel):
+    """Response from @semantic"""
+    answer: str
+    code_example: str | None
+    query_type: str
+    confidence: float
+    formatted_response: str
+
+
+@app.post("/semantic/query", response_model=SemanticQueryResponse, tags=["@semantic Follow-ups"])
+async def semantic_query(request: SemanticQueryRequest) -> SemanticQueryResponse:
+    """
+    Process an @semantic follow-up query.
+    
+    Provides intelligent responses to questions about code review comments.
+    Supports queries like:
+    - "why is this risky?"
+    - "how do I fix this?"
+    - "what's the impact?"
+    
+    **Example request:**
+    ```json
+    {
+        "query": "why is this risky?",
+        "original_comment": "Found duplicate sort key in line 42",
+        "file_path": "src/utils.py",
+        "line_number": 42
+    }
+    ```
+    """
+    from src.followup_handler import SemanticResponder
+    
+    try:
+        responder = SemanticResponder(None)
+        
+        query = responder.parse_query(
+            request.query,
+            request.file_path or "",
+            request.line_number
+        )
+        query.original_comment = request.original_comment
+        
+        response = responder.respond(query)
+        
+        return SemanticQueryResponse(
+            answer=response.answer,
+            code_example=response.code_example,
+            query_type=query.query_type.value,
+            confidence=response.confidence,
+            formatted_response=responder.format_response(response)
+        )
+        
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Query processing failed: {str(e)}"
+        )
+
+
+@app.post("/github/pr/{owner}/{repo}/{number}/followups", tags=["@semantic Follow-ups"])
+async def process_pr_followups(owner: str, repo: str, number: int):
+    """
+    Process @semantic follow-ups on a PR.
+    
+    Scans PR comments for @semantic mentions and generates responses.
+    """
+    from src.github_integration import GitHubClient, GitHubAuth
+    from src.followup_handler import SemanticResponder, GitHubFollowUpHandler
+    
+    auth = GitHubAuth()
+    client = GitHubClient(auth)
+    responder = SemanticResponder(None)
+    handler = GitHubFollowUpHandler(client, responder)
+    
+    try:
+        handler.process_pr_comments(owner, repo, number)
+        return {"status": "processed", "message": "Checked for @semantic mentions"}
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to process follow-ups: {str(e)}"
+        )
+
+
 @app.exception_handler(Exception)
 async def generic_exception_handler(request, exc):
     """Handle unexpected errors."""
