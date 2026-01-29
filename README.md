@@ -13,6 +13,7 @@ An AI-powered codebase search and understanding tool. Index your repositories an
 - 🐙 **GitHub Integration** - Index repos directly from GitHub via API (no clone needed)
 - 📋 **PR Summaries** - AI-generated PR analysis with confidence scores and mermaid diagrams
 - 🤖 **Automated Code Review** - Detect bugs and post review comments on PRs
+- 📦 **Full Repo Ingestion** - Index entire codebases with dependency graphs
 
 ## Quick Start
 
@@ -55,6 +56,10 @@ greptile github https://github.com/facebook/react -c react-source
 # List your GitHub repositories
 greptile github-repos
 greptile github-repos -u torvalds -n 10
+
+# Ingest entire repository for semantic analysis
+greptile ingest https://github.com/facebook/react
+greptile ingest https://github.com/owner/repo --depth 0 -c myproject
 
 # Generate PR summary with AI analysis
 greptile pr-summary https://github.com/owner/repo/pull/123

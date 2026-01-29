@@ -933,6 +933,103 @@ async def github_review_direct(
         )
 
 
+# ============================================================================
+# Repository Ingestion Endpoints
+# ============================================================================
+
+class IngestRequest(BaseModel):
+    """Request to ingest a repository."""
+    url: str = Field(..., description="GitHub repository URL")
+    branch: str | None = Field(default=None, description="Branch to ingest")
+    depth: int = Field(default=1, ge=0, description="Clone depth (0=full)")
+    collection: str | None = Field(default=None, description="Collection name")
+    exclude: list[str] = Field(default_factory=list, description="Exclude patterns")
+
+
+class IngestResponse(BaseModel):
+    """Repository ingestion response."""
+    status: str
+    repo_url: str
+    collection: str
+    files_indexed: int
+    symbols_found: int
+    graph_nodes: int
+    graph_edges: int
+    message: str
+
+
+@app.post("/ingest", response_model=IngestResponse, tags=["Repository Ingestion"])
+async def ingest_repository(request: IngestRequest) -> IngestResponse:
+    """
+    Ingest an entire GitHub repository.
+    
+    Clones the repository, parses all source files, builds a dependency graph,
+    and stores everything in the vector database.
+    
+    **Example request:**
+    ```json
+    {
+        "url": "https://github.com/facebook/react",
+        "branch": "main",
+        "depth": 1
+    }
+    ```
+    """
+    from src.repo_ingestor import RepoIngestor
+    
+    try:
+        ingestor = RepoIngestor()
+        
+        collection_name = ingestor.ingest_repo(
+            repo_url=request.url,
+            branch=request.branch,
+            depth=request.depth if request.depth > 0 else None,
+            exclude_patterns=request.exclude if request.exclude else None
+        )
+        
+        # Count stats
+        files_indexed = sum(1 for n in ingestor.graph.nodes() if n.startswith("file:"))
+        symbols_found = sum(1 for n in ingestor.graph.nodes() if n.startswith("symbol:"))
+        
+        return IngestResponse(
+            status="complete",
+            repo_url=request.url,
+            collection=collection_name,
+            files_indexed=files_indexed,
+            symbols_found=symbols_found,
+            graph_nodes=ingestor.graph.number_of_nodes(),
+            graph_edges=ingestor.graph.number_of_edges(),
+            message=f"Successfully ingested {request.url}",
+        )
+        
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Ingestion failed: {str(e)}"
+        )
+
+
+@app.get("/ingest/status/{collection}", tags=["Repository Ingestion"])
+async def get_ingestion_status(collection: str) -> dict:
+    """Get status of an ingested repository."""
+    from src.search.vector_store import VectorStore
+    
+    try:
+        store = VectorStore(collection_name=collection)
+        count = store.count()
+        
+        return {
+            "collection": collection,
+            "status": "active" if count > 0 else "empty",
+            "chunks": count,
+        }
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Collection '{collection}' not found"
+        )
+
+
 @app.exception_handler(Exception)
 async def generic_exception_handler(request, exc):
     """Handle unexpected errors."""

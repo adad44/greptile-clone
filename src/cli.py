@@ -740,5 +740,56 @@ def review(url: str, dry_run: bool, fmt: str) -> None:
         sys.exit(1)
 
 
+@main.command()
+@click.argument("url")
+@click.option("--branch", "-b", default=None, help="Branch to ingest (default: default branch)")
+@click.option("--depth", "-d", default=1, help="Git clone depth (1=shallow, 0=full)")
+@click.option("--collection", "-c", default=None, help="Collection name (default: auto-generated)")
+@click.option("--exclude", "-e", multiple=True, help="Exclude patterns (can use multiple times)")
+def ingest(url: str, branch: Optional[str], depth: int, collection: Optional[str], exclude: tuple[str, ...]) -> None:
+    """Ingest an entire GitHub repository for semantic analysis.
+    
+    Clones the full repository, parses all source files, builds a dependency
+    graph, and stores everything in the vector database for context-aware
+    search and review.
+    
+    Examples:
+        greptile ingest https://github.com/facebook/react
+        greptile ingest https://github.com/torvalds/linux --depth 0
+        greptile ingest https://github.com/owner/repo -b main -c myproject
+        greptile ingest https://github.com/owner/repo -e "test_" -e "*.min.js"
+    """
+    from src.repo_ingestor import RepoIngestor
+    
+    click.echo(f"🚀 Ingesting repository: {url}")
+    if branch:
+        click.echo(f"   Branch: {branch}")
+    click.echo(f"   Depth: {'full' if depth == 0 else depth}")
+    if exclude:
+        click.echo(f"   Excluding: {', '.join(exclude)}")
+    click.echo()
+    
+    try:
+        ingestor = RepoIngestor()
+        
+        collection_name = ingestor.ingest_repo(
+            repo_url=url,
+            branch=branch,
+            depth=depth if depth > 0 else None,
+            exclude_patterns=list(exclude) if exclude else None
+        )
+        
+        click.echo(f"\n✅ Repository ingested successfully!")
+        click.echo(f"   Collection: {collection_name}")
+        click.echo(f"   Graph nodes: {ingestor.graph.number_of_nodes()}")
+        click.echo(f"   Graph edges: {ingestor.graph.number_of_edges()}")
+        click.echo()
+        click.echo(f"Search with: greptile search <query> --collection {collection_name}")
+        
+    except Exception as e:
+        click.echo(f"❌ Ingestion failed: {e}", err=True)
+        sys.exit(1)
+
+
 if __name__ == "__main__":
     main()
