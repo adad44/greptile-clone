@@ -791,5 +791,96 @@ def ingest(url: str, branch: Optional[str], depth: int, collection: Optional[str
         sys.exit(1)
 
 
+@main.command()
+@click.argument("url")
+@click.option("--repo-collection", "-c", default=None, help="Collection name of ingested repo (for context)")
+def review_context(url: str, repo_collection: Optional[str]) -> None:
+    """Review a PR with full repository context.
+    
+    Analyzes the PR diff with understanding of:
+    - Cross-file dependencies and impacts
+    - Pattern consistency with rest of codebase
+    - Style conventions used in the repo
+    - Related functions/classes that might be affected
+    
+    Examples:
+        greptile review-context https://github.com/owner/repo/pull/123
+        greptile review-context https://github.com/owner/repo/pull/123 -c myrepo_ingested
+    """
+    from src.github_integration import GitHubClient, GitHubAuth
+    from src.pr_analyzer import PRAnalyzer
+    from src.context_reviewer import ContextAwareReviewer, review_pr_with_context
+    from src.repo_ingestor import RepoIngestor
+    
+    click.echo("🧠 Starting context-aware code review...")
+    click.echo()
+    
+    # Setup
+    auth = GitHubAuth()
+    client = GitHubClient(auth)
+    
+    # Parse PR URL
+    try:
+        analyzer = PRAnalyzer(client)
+        owner, repo, number = analyzer.parse_pr_url(url)
+        click.echo(f"📦 Repository: {owner}/{repo}")
+        click.echo(f"🔢 PR Number: #{number}")
+        click.echo()
+    except ValueError as e:
+        click.echo(f"❌ Error: {e}", err=True)
+        sys.exit(1)
+    
+    # Load repo context
+    if repo_collection:
+        click.echo(f"📚 Loading repository context from: {repo_collection}")
+        ingestor = RepoIngestor()
+        # In real impl, would load from stored collection
+        click.echo("   (Using default context)")
+    else:
+        click.echo("⚠️  No repo collection specified. Ingest repo first for best results:")
+        click.echo(f"   greptile ingest https://github.com/{owner}/{repo}")
+        click.echo()
+    
+    # Run context-aware review
+    try:
+        insights = review_pr_with_context(client, owner, repo, number, repo_collection or "")
+        
+        if not insights:
+            click.echo("✅ No contextual issues found!")
+            return
+        
+        click.echo("=" * 70)
+        click.echo("🧠 Context-Aware Review Results")
+        click.echo("=" * 70)
+        click.echo()
+        
+        for i, insight in enumerate(insights, 1):
+            icon = {
+                'impact': '🌊',
+                'pattern': '📐',
+                'dependency': '📦',
+                'style': '🎨'
+            }.get(insight.type, '💡')
+            
+            click.echo(f"{i}. {icon} [{insight.type.upper()}] {insight.severity.value}")
+            click.echo(f"   {insight.message}")
+            
+            if insight.related_files:
+                click.echo(f"   Related: {', '.join(insight.related_files[:3])}")
+            
+            if insight.suggestion:
+                click.echo(f"   💡 {insight.suggestion}")
+            
+            click.echo()
+        
+        click.echo("=" * 70)
+        click.echo(f"Found {len(insights)} contextual insight(s)")
+        click.echo("=" * 70)
+        
+    except Exception as e:
+        click.echo(f"❌ Review failed: {e}", err=True)
+        sys.exit(1)
+
+
 if __name__ == "__main__":
     main()
