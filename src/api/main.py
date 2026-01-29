@@ -599,6 +599,174 @@ async def github_get_repo(owner: str, name: str) -> GitHubRepoResponse:
         )
 
 
+# ============================================================================
+# PR Summary Endpoints
+# ============================================================================
+
+class PRSummaryRequest(BaseModel):
+    """Request for PR summary generation."""
+    url: str = Field(..., description="GitHub PR URL")
+    include_diagram: bool = Field(default=True, description="Generate architecture diagram")
+
+
+class PRFileBreakdown(BaseModel):
+    """File breakdown in PR summary."""
+    filename: str
+    status: str
+    changes: int
+    additions: int
+    deletions: int
+    impact: str
+
+
+class PRSummaryResponse(BaseModel):
+    """PR summary response."""
+    title: str
+    overview: str
+    key_changes: list[str]
+    files_breakdown: list[PRFileBreakdown]
+    architecture_changes: str | None
+    confidence_score: float
+    risk_assessment: str
+    suggestions: list[str]
+    pr_url: str
+    repo: str
+    pr_number: int
+
+
+@app.post("/github/pr/summary", response_model=PRSummaryResponse, tags=["PR Analysis"])
+async def github_pr_summary(request: PRSummaryRequest) -> PRSummaryResponse:
+    """
+    Generate AI summary of a GitHub Pull Request.
+    
+    Provides comprehensive PR analysis including:
+    - Overview and key changes
+    - File-by-file breakdown with impact scores
+    - Confidence score (0-100)
+    - Risk assessment
+    - Architecture diagram (mermaid)
+    - Actionable suggestions
+    
+    **Example request:**
+    ```json
+    {
+        "url": "https://github.com/owner/repo/pull/123",
+        "include_diagram": true
+    }
+    ```
+    """
+    from src.github_integration import GitHubClient, GitHubAuth
+    from src.pr_analyzer import PRAnalyzer
+    
+    auth = GitHubAuth()
+    client = GitHubClient(auth)
+    analyzer = PRAnalyzer(client)
+    
+    # Parse URL
+    try:
+        owner, repo, number = analyzer.parse_pr_url(request.url)
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid PR URL: {str(e)}"
+        )
+    
+    # Generate summary
+    try:
+        summary = analyzer.generate_summary(
+            owner, repo, number,
+            include_diagram=request.include_diagram
+        )
+        
+        return PRSummaryResponse(
+            title=summary.title,
+            overview=summary.overview,
+            key_changes=summary.key_changes,
+            files_breakdown=[
+                PRFileBreakdown(**fb) for fb in summary.files_breakdown
+            ],
+            architecture_changes=summary.architecture_changes,
+            confidence_score=summary.confidence_score,
+            risk_assessment=summary.risk_assessment,
+            suggestions=summary.suggestions,
+            pr_url=request.url,
+            repo=f"{owner}/{repo}",
+            pr_number=number,
+        )
+    except requests.HTTPError as e:
+        if e.response.status_code == 404:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="PR not found or no access"
+            )
+        elif e.response.status_code == 403:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Rate limit exceeded. Set GITHUB_TOKEN for higher limits."
+            )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"GitHub API error: {str(e)}"
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Error generating summary: {str(e)}"
+        )
+
+
+@app.get("/github/pr/{owner}/{repo}/{number}", response_model=PRSummaryResponse, tags=["PR Analysis"])
+async def github_pr_summary_direct(
+    owner: str,
+    repo: str,
+    number: int,
+    include_diagram: bool = True
+) -> PRSummaryResponse:
+    """
+    Generate PR summary directly from path parameters.
+    
+    Example: `GET /github/pr/facebook/react/12345`
+    """
+    from src.github_integration import GitHubClient, GitHubAuth
+    from src.pr_analyzer import PRAnalyzer
+    
+    auth = GitHubAuth()
+    client = GitHubClient(auth)
+    analyzer = PRAnalyzer(client)
+    
+    try:
+        summary = analyzer.generate_summary(
+            owner, repo, number,
+            include_diagram=include_diagram
+        )
+        
+        return PRSummaryResponse(
+            title=summary.title,
+            overview=summary.overview,
+            key_changes=summary.key_changes,
+            files_breakdown=[
+                PRFileBreakdown(**fb) for fb in summary.files_breakdown
+            ],
+            architecture_changes=summary.architecture_changes,
+            confidence_score=summary.confidence_score,
+            risk_assessment=summary.risk_assessment,
+            suggestions=summary.suggestions,
+            pr_url=f"https://github.com/{owner}/{repo}/pull/{number}",
+            repo=f"{owner}/{repo}",
+            pr_number=number,
+        )
+    except requests.HTTPError as e:
+        if e.response.status_code == 404:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="PR not found or no access"
+            )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"GitHub API error: {str(e)}"
+        )
+
+
 @app.exception_handler(Exception)
 async def generic_exception_handler(request, exc):
     """Handle unexpected errors."""

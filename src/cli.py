@@ -539,5 +539,84 @@ def github_repos(user: Optional[str], limit: int, sort: str) -> None:
         sys.exit(1)
 
 
+@main.command()
+@click.argument("url")
+@click.option("--format", "fmt", default="text", type=click.Choice(["text", "json"]), help="Output format")
+@click.option("--no-diagram", is_flag=True, help="Skip architecture diagram generation")
+def pr_summary(url: str, fmt: str, no_diagram: bool) -> None:
+    """Generate AI summary of a GitHub Pull Request.
+    
+    Provides:
+    - Overview of changes
+    - Key changes list
+    - File-by-file breakdown
+    - Confidence score
+    - Risk assessment
+    - Architecture diagram (mermaid)
+    - Suggestions
+    
+    Examples:
+        greptile pr-summary https://github.com/owner/repo/pull/123
+        greptile pr-summary https://github.com/facebook/react/pull/12345 --format json
+    """
+    from src.github_integration import GitHubClient, GitHubAuth
+    from src.pr_analyzer import PRAnalyzer, format_pr_summary
+    import json as json_lib
+    
+    click.echo("🔍 Analyzing Pull Request...")
+    click.echo()
+    
+    # Setup
+    auth = GitHubAuth()
+    client = GitHubClient(auth)
+    analyzer = PRAnalyzer(client)
+    
+    # Parse URL
+    try:
+        owner, repo, number = analyzer.parse_pr_url(url)
+        click.echo(f"📦 Repository: {owner}/{repo}")
+        click.echo(f"🔢 PR Number: #{number}")
+        click.echo()
+    except ValueError as e:
+        click.echo(f"❌ Error: {e}", err=True)
+        sys.exit(1)
+    
+    # Generate summary
+    try:
+        summary = analyzer.generate_summary(
+            owner, repo, number,
+            include_diagram=not no_diagram
+        )
+        
+        if fmt == "json":
+            # JSON output
+            output = {
+                "title": summary.title,
+                "overview": summary.overview,
+                "key_changes": summary.key_changes,
+                "files_breakdown": summary.files_breakdown,
+                "architecture_changes": summary.architecture_changes,
+                "confidence_score": summary.confidence_score,
+                "risk_assessment": summary.risk_assessment,
+                "suggestions": summary.suggestions,
+            }
+            click.echo(json_lib.dumps(output, indent=2))
+        else:
+            # Text output
+            click.echo(format_pr_summary(summary))
+            
+    except requests.HTTPError as e:
+        if e.response.status_code == 404:
+            click.echo(f"❌ PR not found or no access", err=True)
+        elif e.response.status_code == 403:
+            click.echo(f"❌ Rate limit exceeded. Set GITHUB_TOKEN for higher limits.", err=True)
+        else:
+            click.echo(f"❌ GitHub API error: {e}", err=True)
+        sys.exit(1)
+    except Exception as e:
+        click.echo(f"❌ Error generating summary: {e}", err=True)
+        sys.exit(1)
+
+
 if __name__ == "__main__":
     main()

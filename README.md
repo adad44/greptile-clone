@@ -11,6 +11,7 @@ An AI-powered codebase search and understanding tool. Index your repositories an
 - 🚀 **REST API** - FastAPI backend with GitHub integration
 - 🖥️ **CLI Interface** - Index and search from the command line
 - 🐙 **GitHub Integration** - Index repos directly from GitHub via API (no clone needed)
+- 📋 **PR Summaries** - AI-generated PR analysis with confidence scores and mermaid diagrams
 
 ## Quick Start
 
@@ -54,6 +55,10 @@ greptile github https://github.com/facebook/react -c react-source
 greptile github-repos
 greptile github-repos -u torvalds -n 10
 
+# Generate PR summary with AI analysis
+greptile pr-summary https://github.com/owner/repo/pull/123
+greptile pr-summary https://github.com/facebook/react/pull/12345 --format json
+
 # Search the indexed codebase
 greptile search "function that handles user authentication"
 greptile search "authentication logic" --language python
@@ -84,6 +89,14 @@ curl -X POST http://localhost:8000/search \
 # List GitHub repos
 curl http://localhost:8000/github/repos
 curl "http://localhost:8000/github/repos?user=torvalds&limit=10"
+
+# Generate PR summary
+curl -X POST http://localhost:8000/github/pr/summary \
+  -H "Content-Type: application/json" \
+  -d '{"url": "https://github.com/owner/repo/pull/123"}'
+
+# Get PR summary directly
+curl "http://localhost:8000/github/pr/owner/repo/123"
 ```
 
 ## Project Structure
