@@ -131,82 +131,89 @@ class SemanticResponder:
         return handler(query, repo_context)
     
     def _handle_why(self, query: FollowUpQuery, context: dict) -> FollowUpResponse:
-        """Handle 'why is this an issue?' queries"""
-        # Look for the rule in the original comment
-        if "duplicate" in query.original_comment.lower():
-            return FollowUpResponse(
-                answer="This is risky because duplicate sort keys have **no effect** - the second key is ignored. "
-                       "In your code `sorted(items, key=lambda x: (x.y, x.y))`, the second `x.y` does nothing. "
-                       "You probably meant to sort by `x.y` then `x.x` for secondary sorting.",
-                code_example="# ❌ Wrong: Duplicate key has no effect\n"
-                            "items.sort(key=lambda x: (x.y, x.y))\n\n"
-                            "# ✅ Correct: Different keys for primary and secondary sort\n"
-                            "items.sort(key=lambda x: (x.y, x.x))",
-                confidence=0.95
+        """Handle 'why is this an issue?' queries using LLM"""
+        try:
+            from src.llm_client import get_llm
+            llm = get_llm()
+            
+            # Extract code from original comment if present
+            code_match = re.search(r'```python\s*\n(.*?)\n```', query.original_comment, re.DOTALL)
+            code = code_match.group(1) if code_match else query.original_comment
+            
+            # Get issue type from comment
+            issue_type = self._extract_issue_type(query.original_comment)
+            
+            explanation = llm.explain_code_issue(
+                code_snippet=code,
+                issue_type=issue_type,
+                severity="error" if "error" in query.original_comment.lower() else "warning"
             )
-        
-        elif "bare except" in query.original_comment.lower():
+            
             return FollowUpResponse(
-                answer="Bare `except:` catches **all exceptions**, including `KeyboardInterrupt` (Ctrl+C) and `SystemExit`. "
-                       "This makes your code hard to debug and can prevent clean shutdowns. "
-                       "It's a common source of 'mystery bugs' where errors are silently swallowed.",
-                code_example="# ❌ Dangerous: Catches Ctrl+C, SystemExit, everything\n"
-                            "try:\n"
-                            "    do_something()\n"
-                            "except:\n"
-                            "    pass\n\n"
-                            "# ✅ Safer: Only catch expected exceptions\n"
-                            "try:\n"
-                            "    do_something()\n"
-                            "except Exception as e:\n"
-                            "    logger.error(f'Failed: {e}')",
-                confidence=0.95
-            )
-        
-        elif "mutable default" in query.original_comment.lower():
-            return FollowUpResponse(
-                answer="Mutable default arguments are **shared between function calls**. "
-                       "If you modify the default list in one call, it stays modified for the next call. "
-                       "This creates hard-to-debug state bugs that depend on call order.",
-                code_example="# ❌ Dangerous: Shared mutable default\n"
-                            "def append_item(item, items=[]):\n"
-                            "    items.append(item)\n"
-                            "    return items\n\n"
-                            "# ✅ Correct: Create new list each time\n"
-                            "def append_item(item, items=None):\n"
-                            "    if items is None:\n"
-                            "        items = []\n"
-                            "    items.append(item)\n"
-                            "    return items",
-                confidence=0.95
-            )
-        
-        else:
-            return FollowUpResponse(
-                answer=f"This pattern can lead to bugs or maintenance issues. "
-                       f"The specific risk depends on context, but it's flagged based on common pitfalls.",
-                confidence=0.7
-            )
-    
-    def _handle_how(self, query: FollowUpQuery, context: dict) -> FollowUpResponse:
-        """Handle 'how do I fix this?' queries"""
-        # Extract suggested fix from original comment if present
-        suggestion_match = re.search(r'\*\*Suggestion:\*\*\s*```(\w+)?\s*\n(.*?)\n```', 
-                                     query.original_comment, re.DOTALL)
-        
-        if suggestion_match:
-            fix_code = suggestion_match.group(2)
-            return FollowUpResponse(
-                answer="Here's how to fix it based on the suggestion:",
-                code_example=fix_code,
+                answer=explanation,
                 confidence=0.9
             )
-        
+            
+        except Exception as e:
+            # Fallback to hardcoded response
+            return self._fallback_why_response(query)
+    
+    def _fallback_why_response(self, query: FollowUpQuery) -> FollowUpResponse:
+        """Fallback when LLM fails"""
+        if "duplicate" in query.original_comment.lower():
+            return FollowUpResponse(
+                answer="This is risky because duplicate sort keys have **no effect**.",
+                code_example="items.sort(key=lambda x: (x.y, x.x))  # ✅ Use different keys",
+                confidence=0.8
+            )
         return FollowUpResponse(
-            answer="I'd need to see the specific code to give you an exact fix. "
-                   "Can you share the relevant code snippet?",
-            confidence=0.5
+            answer="This pattern can lead to bugs or maintenance issues.",
+            confidence=0.6
         )
+    
+    def _extract_issue_type(self, comment: str) -> str:
+        """Extract issue type from comment"""
+        comment_lower = comment.lower()
+        if "duplicate" in comment_lower:
+            return "duplicate_key"
+        elif "bare except" in comment_lower:
+            return "bare_except"
+        elif "mutable default" in comment_lower:
+            return "mutable_default"
+        elif "unused import" in comment_lower:
+            return "unused_import"
+        else:
+            return "general"
+    
+    def _handle_how(self, query: FollowUpQuery, context: dict) -> FollowUpResponse:
+        """Handle 'how do I fix this?' queries using LLM"""
+        try:
+            from src.llm_client import get_llm
+            llm = get_llm()
+            
+            # Extract code from original comment
+            code_match = re.search(r'```python\s*\n(.*?)\n```', query.original_comment, re.DOTALL)
+            code = code_match.group(1) if code_match else query.original_comment
+            
+            issue_type = self._extract_issue_type(query.original_comment)
+            
+            fix = llm.suggest_fix(
+                code_snippet=code,
+                issue_type=issue_type
+            )
+            
+            return FollowUpResponse(
+                answer="Here's the suggested fix:",
+                code_example=fix,
+                confidence=0.9
+            )
+            
+        except Exception as e:
+            # Fallback
+            return FollowUpResponse(
+                answer="I'd need to see the specific code to give you an exact fix.",
+                confidence=0.5
+            )
     
     def _handle_what(self, query: FollowUpQuery, context: dict) -> FollowUpResponse:
         """Handle 'what does this mean?' queries"""
@@ -225,33 +232,45 @@ class SemanticResponder:
         )
     
     def _handle_impact(self, query: FollowUpQuery, context: dict) -> FollowUpResponse:
-        """Handle 'what's the impact?' queries"""
-        related_files = []
-        
-        # Query the graph for impacted files
-        if self.graph and query.mentioned_symbols:
-            for symbol in query.mentioned_symbols:
-                # Find files that use this symbol
-                for node in self.graph.nodes():
-                    if symbol in node:
-                        for pred in self.graph.predecessors(node):
-                            if pred.startswith("file:"):
-                                related_files.append(pred.replace("file:", ""))
-        
-        if related_files:
-            files_str = ", ".join(related_files[:5])
-            return FollowUpResponse(
-                answer=f"This change could affect the following files that depend on it: {files_str}. "
-                       f"Consider running tests on these files to verify nothing breaks.",
-                related_docs=related_files,
-                confidence=0.8
+        """Handle 'what's the impact?' queries using LLM"""
+        try:
+            from src.llm_client import get_llm
+            llm = get_llm()
+            
+            # Get related files from graph
+            related_files = []
+            if self.graph and query.mentioned_symbols:
+                for symbol in query.mentioned_symbols:
+                    for node in self.graph.nodes():
+                        if symbol in node:
+                            for pred in self.graph.predecessors(node):
+                                if pred.startswith("file:"):
+                                    related_files.append(pred.replace("file:", ""))
+            
+            # Get code context
+            code_match = re.search(r'```python\s*\n(.*?)\n```', query.original_comment, re.DOTALL)
+            code = code_match.group(1) if code_match else ""
+            
+            symbol = query.mentioned_symbols[0] if query.mentioned_symbols else "this function"
+            
+            impact = llm.analyze_impact(
+                changed_code=code,
+                symbol_name=symbol,
+                dependent_files=related_files
             )
-        
-        return FollowUpResponse(
-            answer="The impact is localized to this file based on the current analysis. "
-                   "However, runtime dependencies (dynamic imports, reflection) could affect other parts.",
-            confidence=0.6
-        )
+            
+            return FollowUpResponse(
+                answer=impact,
+                related_docs=related_files,
+                confidence=0.85
+            )
+            
+        except Exception as e:
+            # Fallback to basic response
+            return FollowUpResponse(
+                answer="The impact depends on how this code is used throughout the codebase.",
+                confidence=0.5
+            )
     
     def _handle_alternative(self, query: FollowUpQuery, context: dict) -> FollowUpResponse:
         """Handle 'are there alternatives?' queries"""
@@ -277,17 +296,37 @@ class SemanticResponder:
         )
     
     def _handle_other(self, query: FollowUpQuery, context: dict) -> FollowUpResponse:
-        """Handle other/unclear queries"""
-        return FollowUpResponse(
-            answer=f"I see you mentioned @semantic. I'm here to help explain this code review comment.\n\n"
-                   f"You asked: '{query.query_text}'\n\n"
-                   f"Try asking:\n"
-                   f"- '@semantic why is this risky?'\n"
-                   f"- '@semantic how do I fix this?'\n"
-                   f"- '@semantic what does this mean?'\n"
-                   f"- '@semantic what's the impact?'",
-            confidence=0.9
-        )
+        """Handle other/unclear queries using LLM"""
+        try:
+            from src.llm_client import get_llm
+            llm = get_llm()
+            
+            # Get code context
+            code_match = re.search(r'```python\s*\n(.*?)\n```', query.original_comment, re.DOTALL)
+            code = code_match.group(1) if code_match else ""
+            
+            answer = llm.answer_followup(
+                query=query.query_text,
+                original_comment=query.original_comment,
+                code_snippet=code
+            )
+            
+            return FollowUpResponse(
+                answer=answer,
+                confidence=0.85
+            )
+            
+        except Exception as e:
+            # Fallback
+            return FollowUpResponse(
+                answer=f"I see you mentioned @semantic. I'm here to help!\n\n"
+                       f"You asked: '{query.query_text}'\n\n"
+                       f"Try asking:\n"
+                       f"- '@semantic why is this risky?'\n"
+                       f"- '@semantic how do I fix this?'\n"
+                       f"- '@semantic what does this mean?'",
+                confidence=0.7
+            )
     
     def format_response(self, response: FollowUpResponse) -> str:
         """Format a response for posting to GitHub"""

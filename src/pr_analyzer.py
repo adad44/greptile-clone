@@ -145,7 +145,8 @@ class PRAnalyzer:
         owner: str,
         repo: str,
         number: int,
-        include_diagram: bool = True
+        include_diagram: bool = True,
+        use_llm: bool = True
     ) -> PRSummary:
         """Generate AI summary of a PR."""
         # Fetch PR data
@@ -172,9 +173,27 @@ class PRAnalyzer:
         # Suggestions
         suggestions = self._generate_suggestions(pr, files)
         
+        # Generate overview with LLM if available
+        if use_llm:
+            try:
+                from src.llm_client import get_llm
+                llm = get_llm()
+                
+                overview = llm.generate_pr_summary(
+                    pr_title=pr.title,
+                    pr_description=pr.body,
+                    files_changed=[{"filename": f.filename, "additions": f.additions, "deletions": f.deletions} for f in files[:20]],
+                    total_changes={"additions": pr.additions, "deletions": pr.deletions, "files": pr.changed_files}
+                )
+            except Exception as e:
+                # Fallback to rule-based
+                overview = self._generate_overview(pr, files)
+        else:
+            overview = self._generate_overview(pr, files)
+        
         return PRSummary(
             title=pr.title,
-            overview=self._generate_overview(pr, files),
+            overview=overview,
             key_changes=key_changes,
             files_breakdown=files_breakdown,
             architecture_changes=architecture_changes,
