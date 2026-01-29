@@ -420,6 +420,185 @@ async def delete_collection(name: str) -> DeleteResponse:
 # Error Handlers
 # ============================================================================
 
+# ============================================================================
+# GitHub Integration Endpoints
+# ============================================================================
+
+class GitHubIndexRequest(BaseModel):
+    """Request to index a GitHub repository."""
+    url: str = Field(..., description="GitHub repository URL")
+    collection: str = Field(default=None, description="Collection name (default: owner_repo)")
+    api_only: bool = Field(default=True, description="Index via API without cloning")
+    branch: str | None = Field(default=None, description="Branch to index")
+
+
+class GitHubIndexResponse(BaseModel):
+    """Response from GitHub indexing."""
+    status: str
+    repo: str
+    collection: str
+    files_indexed: int
+    chunks_created: int
+    message: str
+
+
+class GitHubRepoResponse(BaseModel):
+    """GitHub repository information."""
+    owner: str
+    name: str
+    full_name: str
+    url: str
+    description: str | None
+    stars: int
+    language: str | None
+    private: bool
+    default_branch: str
+
+
+@app.post("/github/index", response_model=GitHubIndexResponse, tags=["GitHub"])
+async def github_index(request: GitHubIndexRequest) -> GitHubIndexResponse:
+    """
+    Index a GitHub repository.
+    
+    Indexes a public or private (with token) GitHub repository
+    directly via the GitHub API without cloning.
+    
+    **Example request:**
+    ```json
+    {
+        "url": "https://github.com/owner/repo",
+        "collection": "myproject",
+        "api_only": true
+    }
+    ```
+    """
+    from src.github_integration import GitHubClient, GitHubAuth, GitHubIndexer
+    
+    auth = GitHubAuth()
+    client = GitHubClient(auth)
+    
+    # Parse URL
+    try:
+        owner, name = client.parse_url(request.url)
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid GitHub URL: {str(e)}"
+        )
+    
+    # Get repo info
+    try:
+        repo = client.get_repo(owner, name)
+    except requests.HTTPError as e:
+        if e.response.status_code == 404:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Repository not found: {owner}/{name}"
+            )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"GitHub API error: {str(e)}"
+        )
+    
+    collection = request.collection or f"{owner}_{name}"
+    
+    # Index the repo
+    indexer = GitHubIndexer(client)
+    
+    try:
+        result = indexer.index_repo(owner, name, collection)
+        
+        return GitHubIndexResponse(
+            status=result["status"],
+            repo=repo.full_name,
+            collection=result["collection"],
+            files_indexed=result.get("files", 0),
+            chunks_created=result.get("chunks", 0),
+            message=f"Successfully indexed {repo.full_name}"
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Indexing failed: {str(e)}"
+        )
+
+
+@app.get("/github/repos", response_model=list[GitHubRepoResponse], tags=["GitHub"])
+async def github_list_repos(
+    user: str | None = None,
+    limit: int = 30,
+    sort: str = "updated"
+) -> list[GitHubRepoResponse]:
+    """
+    List GitHub repositories.
+    
+    Lists repositories for authenticated user or specified username.
+    """
+    from src.github_integration import GitHubClient, GitHubAuth
+    
+    auth = GitHubAuth()
+    client = GitHubClient(auth)
+    
+    try:
+        repos = client.list_user_repos(username=user, per_page=limit, sort=sort)
+        
+        return [
+            GitHubRepoResponse(
+                owner=r.owner,
+                name=r.name,
+                full_name=r.full_name,
+                url=r.url,
+                description=r.description,
+                stars=r.stars,
+                language=r.language,
+                private=r.private,
+                default_branch=r.default_branch,
+            )
+            for r in repos
+        ]
+    except requests.HTTPError as e:
+        raise HTTPException(
+            status_code=e.response.status_code,
+            detail=f"GitHub API error: {str(e)}"
+        )
+
+
+@app.get("/github/repo/{owner}/{name}", response_model=GitHubRepoResponse, tags=["GitHub"])
+async def github_get_repo(owner: str, name: str) -> GitHubRepoResponse:
+    """
+    Get information about a GitHub repository.
+    """
+    from src.github_integration import GitHubClient, GitHubAuth
+    
+    auth = GitHubAuth()
+    client = GitHubClient(auth)
+    
+    try:
+        repo = client.get_repo(owner, name)
+        
+        return GitHubRepoResponse(
+            owner=repo.owner,
+            name=repo.name,
+            full_name=repo.full_name,
+            url=repo.url,
+            description=repo.description,
+            stars=repo.stars,
+            language=repo.language,
+            private=repo.private,
+            default_branch=repo.default_branch,
+        )
+    except requests.HTTPError as e:
+        if e.response.status_code == 404:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Repository not found: {owner}/{name}"
+            )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"GitHub API error: {str(e)}"
+        )
+
+
 @app.exception_handler(Exception)
 async def generic_exception_handler(request, exc):
     """Handle unexpected errors."""

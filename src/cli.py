@@ -360,5 +360,184 @@ def delete(name: str, data_dir: str, yes: bool) -> None:
     click.echo(f"✅ Deleted collection '{name}'")
 
 
+@main.command()
+@click.argument("url")
+@click.option("--collection", "-c", default=None, help="Collection name (default: owner_repo)")
+@click.option("--branch", "-b", default=None, help="Branch to clone/index")
+@click.option("--api-only", is_flag=True, help="Index via API without local clone")
+@click.option("--data-dir", "-d", default="./chroma_data", help="Directory for ChromaDB storage")
+@click.pass_context
+def github(
+    ctx: click.Context,
+    url: str,
+    collection: Optional[str],
+    branch: Optional[str],
+    api_only: bool,
+    data_dir: str,
+) -> None:
+    """Index a GitHub repository.
+    
+    Supports indexing via API (no download) or local clone.
+    
+    Examples:
+        greptile github https://github.com/torvalds/linux
+        greptile github https://github.com/facebook/react -c react-source
+        greptile github https://github.com/owner/repo --api-only
+    """
+    from src.github_integration import GitHubClient, GitHubAuth, GitHubIndexer
+    
+    verbose = ctx.obj.get("verbose", False)
+    
+    # Setup auth
+    auth = GitHubAuth()
+    client = GitHubClient(auth)
+    
+    # Parse URL
+    try:
+        owner, name = client.parse_url(url)
+        click.echo(f"📦 Repository: {owner}/{name}")
+    except ValueError as e:
+        click.echo(f"❌ Error: {e}", err=True)
+        sys.exit(1)
+    
+    # Get repo info
+    try:
+        repo = client.get_repo(owner, name)
+        click.echo(f"   Description: {repo.description or 'N/A'}")
+        click.echo(f"   Language: {repo.language or 'N/A'}")
+        click.echo(f"   Stars: {repo.stars:,}")
+        if repo.private:
+            click.echo("   ⚠️  Private repository")
+    except Exception as e:
+        click.echo(f"❌ Could not fetch repo info: {e}", err=True)
+        sys.exit(1)
+    
+    collection_name = collection or f"{owner}_{name}"
+    
+    if api_only:
+        # Index via API without clone
+        click.echo(f"\n🚀 Indexing via GitHub API...")
+        indexer = GitHubIndexer(client)
+        
+        try:
+            result = indexer.index_repo(owner, name, collection_name)
+            
+            if result["status"] == "complete":
+                click.echo(f"\n✅ Indexed successfully!")
+                click.echo(f"   Files: {result['files']}")
+                click.echo(f"   Chunks: {result['chunks']}")
+                click.echo(f"   Collection: {result['collection']}")
+            else:
+                click.echo("⚠️  No code files found to index")
+                
+        except Exception as e:
+            click.echo(f"❌ Indexing failed: {e}", err=True)
+            sys.exit(1)
+    else:
+        # Clone and index locally
+        import tempfile
+        from pathlib import Path
+        
+        click.echo(f"\n📥 Cloning repository...")
+        
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                dest = Path(tmpdir)
+                cloned_path = client.clone_repo(
+                    repo, 
+                    dest, 
+                    branch=branch,
+                    depth=1  # Shallow clone for faster indexing
+                )
+                
+                click.echo(f"   Cloned to: {cloned_path}")
+                
+                # Now index the cloned repo
+                from src.indexer.parser import CodeParser
+                from src.indexer.embedder import CodeEmbedder
+                from src.search.vector_store import VectorStore
+                
+                click.echo("\n📄 Parsing and indexing...")
+                
+                parser = CodeParser()
+                embedder = CodeEmbedder()
+                store = VectorStore(persist_directory=data_dir, collection_name=collection_name)
+                
+                chunks = list(parser.parse_directory(cloned_path, recursive=True))
+                
+                if not chunks:
+                    click.echo("⚠️  No source files found")
+                    return
+                
+                click.echo(f"   Found {len(chunks)} code chunks")
+                
+                # Clear existing
+                if store.count() > 0:
+                    store.delete_collection()
+                    store.set_collection(collection_name)
+                
+                # Embed and store
+                embedded = embedder.embed_code_chunks(chunks, show_progress=True)
+                store.add_chunks(embedded)
+                
+                click.echo(f"\n✅ Indexed successfully!")
+                click.echo(f"   Files: {len(set(c.file_path for c in chunks))}")
+                click.echo(f"   Chunks: {len(chunks)}")
+                click.echo(f"   Collection: {collection_name}")
+                
+            except Exception as e:
+                click.echo(f"❌ Clone/Index failed: {e}", err=True)
+                sys.exit(1)
+
+
+@main.command(name="github-repos")
+@click.option("--user", "-u", default=None, help="GitHub username (default: authenticated user)")
+@click.option("--limit", "-n", default=30, help="Number of repos to list")
+@click.option("--sort", default="updated", help="Sort by: created, updated, pushed, full_name")
+def github_repos(user: Optional[str], limit: int, sort: str) -> None:
+    """List GitHub repositories.
+    
+    Lists repos for authenticated user or specified username.
+    
+    Examples:
+        greptile github-repos
+        greptile github-repos -u torvalds -n 10
+        greptile github-repos --sort stars
+    """
+    from src.github_integration import GitHubClient, GitHubAuth
+    
+    auth = GitHubAuth()
+    client = GitHubClient(auth)
+    
+    if not auth.is_authenticated and not user:
+        click.echo("⚠️  Not authenticated. Set GITHUB_TOKEN or specify --user")
+        click.echo("   Public repos only, lower rate limits apply.")
+    
+    try:
+        repos = client.list_user_repos(username=user, per_page=limit, sort=sort)
+        
+        if not repos:
+            click.echo("No repositories found.")
+            return
+        
+        target = user or "your"
+        click.echo(f"\n📚 {target}'s repositories ({len(repos)} shown):")
+        click.echo("=" * 70)
+        
+        for repo in repos:
+            private_indicator = "🔒" if repo.private else "📁"
+            click.echo(f"{private_indicator} {repo.full_name}")
+            if repo.description:
+                # Truncate long descriptions
+                desc = repo.description[:60] + "..." if len(repo.description) > 60 else repo.description
+                click.echo(f"   {desc}")
+            click.echo(f"   ⭐ {repo.stars:,} | 📝 {repo.language or 'N/A'}")
+            click.echo()
+            
+    except Exception as e:
+        click.echo(f"❌ Error: {e}", err=True)
+        sys.exit(1)
+
+
 if __name__ == "__main__":
     main()

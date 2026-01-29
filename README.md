@@ -8,8 +8,9 @@ An AI-powered codebase search and understanding tool. Index your repositories an
 - 🌳 **AST-Aware Parsing** - Uses tree-sitter for language-aware code analysis
 - 🧠 **Embedding Generation** - Converts code into searchable vector representations
 - 💾 **Vector Storage** - ChromaDB-powered similarity search
-- 🚀 **REST API** - FastAPI backend for easy integration
+- 🚀 **REST API** - FastAPI backend with GitHub integration
 - 🖥️ **CLI Interface** - Index and search from the command line
+- 🐙 **GitHub Integration** - Index repos directly from GitHub via API (no clone needed)
 
 ## Quick Start
 
@@ -28,16 +29,34 @@ source .venv/bin/activate  # On Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
 ```
 
+### GitHub Setup (Optional)
+
+For private repos and higher rate limits:
+```bash
+export GITHUB_TOKEN=your_github_token_here
+```
+
+Generate token at: https://github.com/settings/tokens
+
 ### Usage
 
 #### CLI
 
 ```bash
-# Index a repository
+# Index a local repository
 greptile index /path/to/your/repo
+
+# Index a GitHub repository (no clone needed!)
+greptile github https://github.com/owner/repo
+greptile github https://github.com/facebook/react -c react-source
+
+# List your GitHub repositories
+greptile github-repos
+greptile github-repos -u torvalds -n 10
 
 # Search the indexed codebase
 greptile search "function that handles user authentication"
+greptile search "authentication logic" --language python
 
 # Start the API server
 greptile serve
@@ -52,10 +71,19 @@ uvicorn src.api.main:app --reload
 # Health check
 curl http://localhost:8000/health
 
-# Search (once implemented)
+# Index a GitHub repo
+curl -X POST http://localhost:8000/github/index \
+  -H "Content-Type: application/json" \
+  -d '{"url": "https://github.com/owner/repo", "collection": "myproject"}'
+
+# Search
 curl -X POST http://localhost:8000/search \
   -H "Content-Type: application/json" \
   -d '{"query": "authentication logic"}'
+
+# List GitHub repos
+curl http://localhost:8000/github/repos
+curl "http://localhost:8000/github/repos?user=torvalds&limit=10"
 ```
 
 ## Project Structure
