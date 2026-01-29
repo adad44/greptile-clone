@@ -8,6 +8,7 @@ import os
 import json
 from typing import Optional, List
 from dataclasses import dataclass
+from pathlib import Path
 
 import requests
 
@@ -23,13 +24,50 @@ class LLMResponse:
 class KimiClient:
     """Client for Kimi LLM API"""
     
-    def __init__(self, api_key: Optional[str] = None):
-        self.api_key = api_key or os.environ.get("KIMI_API_KEY")
-        self.base_url = "https://api.moonshot.ai/v1"
-        self.model = "kimi-k2.5"
+    def __init__(self, api_key: Optional[str] = None, base_url: Optional[str] = None):
+        # Try to get from config
+        config = self._get_config()
+        
+        self.api_key = api_key or os.environ.get("KIMI_API_KEY") or config.get("api_key")
+        self.base_url = base_url or config.get("base_url", "https://api.moonshot.ai/v1")
+        self.model = "kimi-k2.5"  # Standard model name
         
         if not self.api_key:
-            raise ValueError("Kimi API key required. Set KIMI_API_KEY env var.")
+            raise ValueError("Kimi API key required. Set KIMI_API_KEY env var or configure in clawdbot.")
+    
+    def _get_config(self) -> dict:
+        """Get config from clawdbot"""
+        try:
+            import json
+            config_path = Path.home() / ".clawdbot" / "clawdbot.json"
+            if config_path.exists():
+                with open(config_path) as f:
+                    config = json.load(f)
+                providers = config.get("models", {}).get("providers", {})
+                moonshot = providers.get("moonshot", {})
+                return {
+                    "api_key": moonshot.get("apiKey"),
+                    "base_url": moonshot.get("baseUrl", "https://api.moonshot.ai/v1")
+                }
+        except Exception as e:
+            print(f"Config error: {e}")
+        return {}
+    
+    def _get_key_from_config(self) -> Optional[str]:
+        """Try to get key from clawdbot config"""
+        try:
+            import json
+            config_path = Path.home() / ".clawdbot" / "clawdbot.json"
+            if config_path.exists():
+                with open(config_path) as f:
+                    config = json.load(f)
+                # Look for moonshot provider
+                providers = config.get("models", {}).get("providers", {})
+                moonshot = providers.get("moonshot", {})
+                return moonshot.get("apiKey")
+        except:
+            pass
+        return None
     
     def chat(self, 
              messages: List[dict], 
