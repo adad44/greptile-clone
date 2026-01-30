@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 import logging
 
-from fastapi import FastAPI, HTTPException, status, BackgroundTasks
+from fastapi import FastAPI, HTTPException, status, BackgroundTasks, Request
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
@@ -1028,6 +1028,167 @@ async def get_ingestion_status(collection: str) -> dict:
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Collection '{collection}' not found"
         )
+
+
+# ============================================================================
+# GitHub App Webhook Endpoint
+# ============================================================================
+
+import hmac
+import hashlib
+import json
+
+# GitHub App configuration from environment
+GITHUB_APP_ID = os.environ.get("GITHUB_APP_ID", "")
+GITHUB_WEBHOOK_SECRET = os.environ.get("GITHUB_WEBHOOK_SECRET", "")
+
+
+class WebhookPayload(BaseModel):
+    """GitHub webhook payload."""
+    action: str | None = None
+    pull_request: dict | None = None
+    repository: dict | None = None
+    installation: dict | None = None
+
+
+def verify_webhook_signature(payload: bytes, signature: str, secret: str) -> bool:
+    """Verify GitHub webhook signature."""
+    if not secret:
+        return True  # Skip verification if no secret set
+    
+    if not signature.startswith("sha256="):
+        return False
+    
+    expected = "sha256=" + hmac.new(
+        secret.encode(),
+        payload,
+        hashlib.sha256
+    ).hexdigest()
+    
+    return hmac.compare_digest(expected, signature)
+
+
+@app.post("/webhook", tags=["GitHub App"])
+async def github_webhook(
+    request: Request,
+    background_tasks: BackgroundTasks
+):
+    """
+    Receive GitHub App webhooks.
+    
+    Handles PR events and automatically reviews new pull requests.
+    """
+    # Get raw body for signature verification
+    body = await request.body()
+    signature = request.headers.get("X-Hub-Signature-256", "")
+    event_type = request.headers.get("X-GitHub-Event", "")
+    
+    # Verify signature
+    if GITHUB_WEBHOOK_SECRET and not verify_webhook_signature(
+        body, signature, GITHUB_WEBHOOK_SECRET
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid signature"
+        )
+    
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid JSON"
+        )
+    
+    # Log the event
+    action = payload.get("action", "unknown")
+    repo_name = payload.get("repository", {}).get("full_name", "unknown")
+    logger.info(f"📩 Webhook: {event_type} - {action} on {repo_name}")
+    
+    # Handle pull request events
+    if event_type == "pull_request":
+        pr_data = payload.get("pull_request", {})
+        pr_number = pr_data.get("number")
+        
+        # Review when PR is opened or synchronized
+        if action in ["opened", "synchronize"]:
+            background_tasks.add_task(
+                _review_pr_from_webhook,
+                owner=payload["repository"]["owner"]["login"],
+                repo=payload["repository"]["name"],
+                number=pr_number,
+                pr_title=pr_data.get("title", ""),
+                pr_body=pr_data.get("body", "")
+            )
+            return {"status": "accepted", "action": "review_scheduled"}
+    
+    # Handle pull request review comment events
+    if event_type == "pull_request_review_comment":
+        comment_body = payload.get("comment", {}).get("body", "")
+        
+        # Check for @semantic mentions
+        if "@semantic" in comment_body.lower():
+            background_tasks.add_task(
+                _handle_semantic_mention,
+                owner=payload["repository"]["owner"]["login"],
+                repo=payload["repository"]["name"],
+                pr_number=payload["pull_request"]["number"],
+                comment_id=payload["comment"]["id"],
+                comment_body=comment_body
+            )
+            return {"status": "accepted", "action": "semantic_query_scheduled"}
+    
+    return {"status": "received", "event": event_type}
+
+
+async def _review_pr_from_webhook(
+    owner: str,
+    repo: str,
+    number: int,
+    pr_title: str,
+    pr_body: str
+):
+    """Background task to review PR from webhook."""
+    from src.github_integration import GitHubClient, GitHubAuth
+    from src.code_reviewer import review_pr
+    
+    try:
+        auth = GitHubAuth()
+        client = GitHubClient(auth)
+        
+        logger.info(f"🔍 Auto-reviewing {owner}/{repo}#{number}")
+        result = review_pr(client, owner, repo, number, post_comments=True)
+        
+        logger.info(
+            f"✅ Review complete: {result.error_count} errors, "
+            f"{result.warning_count} warnings"
+        )
+    except Exception as e:
+        logger.error(f"❌ Auto-review failed: {e}")
+
+
+async def _handle_semantic_mention(
+    owner: str,
+    repo: str,
+    pr_number: int,
+    comment_id: int,
+    comment_body: str
+):
+    """Background task to handle @semantic mention."""
+    from src.github_integration import GitHubClient, GitHubAuth
+    from src.followup_handler import SemanticResponder, GitHubFollowUpHandler
+    
+    try:
+        auth = GitHubAuth()
+        client = GitHubClient(auth)
+        responder = SemanticResponder(None)
+        handler = GitHubFollowUpHandler(client, responder)
+        
+        logger.info(f"💬 Processing @semantic mention on {owner}/{repo}#{pr_number}")
+        handler.process_pr_comments(owner, repo, pr_number)
+        
+    except Exception as e:
+        logger.error(f"❌ @semantic handling failed: {e}")
 
 
 # ============================================================================

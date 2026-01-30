@@ -41,14 +41,95 @@ class GitHubRepo:
 
 
 class GitHubAuth:
-    """Handle GitHub authentication."""
+    """Handle GitHub authentication (token or GitHub App)."""
     
     def __init__(self, token: Optional[str] = None):
         self.token = token or os.environ.get("GITHUB_TOKEN")
+        self.app_id = os.environ.get("GITHUB_APP_ID")
+        self.private_key_path = os.environ.get("GITHUB_APP_PRIVATE_KEY_PATH")
         self._headers = {}
+        self._installation_token = None
+        
         if self.token:
             self._headers["Authorization"] = f"token {self.token}"
             self._headers["Accept"] = "application/vnd.github.v3+json"
+    
+    def _generate_jwt(self) -> str:
+        """Generate JWT for GitHub App authentication."""
+        import time
+        import jwt
+        from pathlib import Path
+        
+        # Read private key
+        if not self.private_key_path or not Path(self.private_key_path).exists():
+            raise ValueError("GitHub App private key not found")
+        
+        with open(self.private_key_path) as f:
+            private_key = f.read()
+        
+        # Generate JWT
+        now = int(time.time())
+        payload = {
+            "iat": now,
+            "exp": now + 600,  # 10 minutes
+            "iss": self.app_id
+        }
+        
+        return jwt.encode(payload, private_key, algorithm="RS256")
+    
+    def get_installation_token(self, installation_id: int) -> str:
+        """Get installation access token."""
+        if self._installation_token:
+            return self._installation_token
+        
+        jwt_token = self._generate_jwt()
+        
+        response = requests.post(
+            f"https://api.github.com/app/installations/{installation_id}/access_tokens",
+            headers={
+                "Authorization": f"Bearer {jwt_token}",
+                "Accept": "application/vnd.github.v3+json"
+            },
+            timeout=30
+        )
+        response.raise_for_status()
+        
+        self._installation_token = response.json()["token"]
+        return self._installation_token
+    
+    def get_installation_for_repo(self, owner: str, repo: str) -> int:
+        """Get installation ID for a repository."""
+        if not self.app_id:
+            raise ValueError("GitHub App ID not configured")
+        
+        jwt_token = self._generate_jwt()
+        
+        response = requests.get(
+            f"https://api.github.com/repos/{owner}/{repo}/installation",
+            headers={
+                "Authorization": f"Bearer {jwt_token}",
+                "Accept": "application/vnd.github.v3+json"
+            },
+            timeout=30
+        )
+        response.raise_for_status()
+        
+        return response.json()["id"]
+    
+    def get_auth_headers_for_repo(self, owner: str, repo: str) -> dict:
+        """Get authentication headers for a specific repo."""
+        if self.token:
+            return self.headers
+        
+        if self.app_id and self.private_key_path:
+            installation_id = self.get_installation_for_repo(owner, repo)
+            token = self.get_installation_token(installation_id)
+            return {
+                "Authorization": f"token {token}",
+                "Accept": "application/vnd.github.v3+json"
+            }
+        
+        return {}
     
     @property
     def headers(self) -> dict:
@@ -56,7 +137,7 @@ class GitHubAuth:
     
     @property
     def is_authenticated(self) -> bool:
-        return bool(self.token)
+        return bool(self.token) or bool(self.app_id)
     
     def verify(self) -> bool:
         """Verify token is valid."""
