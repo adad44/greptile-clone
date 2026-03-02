@@ -1,4 +1,4 @@
-# Greptile Clone
+# Semantic Engine
 
 An AI-powered codebase search and understanding tool. Index your repositories and search them using natural language queries.
 
